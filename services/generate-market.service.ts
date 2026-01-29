@@ -1,0 +1,209 @@
+import { analyzePostForMarket } from '../lib/ai';
+import { prisma } from '../lib/prisma';
+import type {
+  GeneratedMarket,
+  GenerateMarketResult,
+  MarketAction,
+} from '../types/generate-market.types';
+import { getPostByPidX } from './get-post-by-pid-x.service';
+
+function extractPidFromUrl(url: string): string | null {
+  const patterns = [/(?:x\.com|twitter\.com)\/\w+\/status\/(\d+)/i, /\/status\/(\d+)/i];
+
+  for (const pattern of patterns) {
+    const match = url.match(pattern);
+    if (match?.[1]) {
+      return match[1];
+    }
+  }
+
+  return null;
+}
+
+function generateMarketId(question: string): string {
+  const slug = question
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, '')
+    .replace(/\s+/g, '-')
+    .slice(0, 50);
+
+  return `predict-x-${slug}`;
+}
+
+const DEFAULT_ACTIONS: MarketAction[] = [
+  { label: 'YES', type: 'positive' },
+  { label: 'NO', type: 'negative' },
+];
+
+export async function generateMarket(url: string): Promise<GenerateMarketResult> {
+  const pid = extractPidFromUrl(url);
+
+  if (!pid) {
+    return {
+      success: false,
+      reason: 'Invalid X/Twitter URL. Please provide a valid post URL.',
+    };
+  }
+
+  const existingPost = await prisma.post.findUnique({
+    where: { pid },
+    include: { market: true },
+  });
+
+  if (existingPost) {
+    return {
+      success: false,
+      reason: 'A prediction market for this post already exists.',
+    };
+  }
+
+  let postData;
+  try {
+    postData = await getPostByPidX(pid);
+  } catch (error) {
+    return {
+      success: false,
+      reason: `Failed to fetch post data: ${error instanceof Error ? error.message : 'Unknown error'}`,
+    };
+  }
+
+  const tweetResult = postData.result?.tweetResult?.result;
+
+  if (!tweetResult) {
+    return {
+      success: false,
+      reason: 'Post not found or has been deleted.',
+    };
+  }
+
+  const userResult = tweetResult.core?.user_results?.result;
+  const legacy = tweetResult.legacy;
+  const userLegacy = userResult?.legacy;
+
+  if (!userResult || !legacy) {
+    return {
+      success: false,
+      reason: 'Unable to parse post data.',
+    };
+  }
+
+  const postText =
+    tweetResult.note_tweet?.note_tweet_results?.result?.text || legacy.full_text || '';
+
+  const userCore = (userResult as any)?.core;
+  const authorName = userCore?.name || userLegacy?.name || 'Unknown';
+  const authorUsername = userCore?.screen_name || userLegacy?.screen_name || 'unknown';
+
+  let aiAnalysis;
+
+  try {
+    aiAnalysis = await analyzePostForMarket({
+      postText,
+      authorName,
+      authorUsername,
+    });
+  } catch (error) {
+    return {
+      success: false,
+      reason: `AI analysis failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+    };
+  }
+
+  if (!aiAnalysis.possible) {
+    return {
+      success: false,
+      reason: aiAnalysis.rejectionReason || 'This post cannot be turned into a prediction market.',
+    };
+  }
+
+  const question = aiAnalysis.question!;
+  const description = aiAnalysis.description!;
+  const probability = aiAnalysis.probability!;
+  const suggestedEndDays = aiAnalysis.suggestedEndDays || 7;
+
+  const existingMarket = await prisma.market.findFirst({
+    where: { question },
+  });
+
+  if (existingMarket) {
+    return {
+      success: false,
+      reason: 'A prediction market with this question already exists.',
+    };
+  }
+
+  const endDate = new Date();
+  endDate.setDate(endDate.getDate() + suggestedEndDays);
+
+  const contractAddress: string | null = null;
+  const blockchainMarketId: number | null = null;
+
+  const protocols = [
+    { name: 'Beefy', icon: '/images/protocol/beefy.png', apy: 12 },
+    { name: 'Dolomite', icon: '/images/protocol/dolomite.png', apy: 10 },
+    { name: 'InitCapital', icon: '/images/protocol/initcapital.png', apy: 8 },
+  ];
+  const highestApyProtocol = protocols.reduce((prev, current) =>
+    prev.apy > current.apy ? prev : current
+  );
+
+  const avatarResult = (userResult as any)?.avatar;
+  const rawProfileImageUrl = avatarResult?.image_url || userLegacy?.profile_image_url_https;
+  const profileImageUrl = rawProfileImageUrl
+    ? rawProfileImageUrl.replace('_normal', '_400x400')
+    : '/images/default-avatar.png';
+
+  const market: GeneratedMarket = {
+    id: generateMarketId(question),
+    question,
+    description,
+    imageUrl: profileImageUrl,
+    author: {
+      name: authorName,
+      username: `@${authorUsername}`,
+      userId: userResult.rest_id,
+      avatar: profileImageUrl,
+      verifiedGov:
+        userResult.affiliates_highlighted_label?.label?.userLabelType === 'GovernmentLabel',
+      verifiedBlue: userResult.is_blue_verified || false,
+      verifiedOrange: false,
+    },
+    post: {
+      pid,
+      text: postText,
+      banner: userLegacy.profile_banner_url || null,
+      createdAt: legacy.created_at,
+    },
+    probability: {
+      value: probability,
+      unit: 'percent',
+    },
+    engagement: {
+      replies: legacy.reply_count || 0,
+      reposts: legacy.retweet_count || 0,
+      likes: legacy.favorite_count || 0,
+      views: parseInt(tweetResult.views?.count || '0', 10),
+    },
+    source: {
+      platform: 'x',
+      url,
+    },
+    market: {
+      blockchainMarketId,
+      contractAddress,
+      tvl: null,
+      protocol: highestApyProtocol,
+      token: { name: 'USDC', icon: '/images/token/usdc.png' },
+      endDate: endDate.toISOString(),
+      totalPoolSize: null,
+      totalYieldUntilEnd: null,
+      createdAt: new Date().toISOString(),
+    },
+    actions: DEFAULT_ACTIONS,
+  };
+
+  return {
+    success: true,
+    data: market,
+  };
+}
